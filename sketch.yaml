@@ -1,0 +1,14 @@
+profiles:
+  ESP32-WROOM-DA Module:
+    fqbn: esp32:esp32:esp32da:UploadSpeed=115200,DebugLevel=verbose
+    platforms:
+      - platform: esp32:esp32
+    port: COM7
+    protocol: serial
+    port_config:
+      baudrate: "115200"
+    libraries:
+      - U8g2 (2.35.30)
+      - WiFiManager (2.0.17)
+    notes: a
+default_profile: ESP32-WROOM-DA Module
