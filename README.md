@@ -1,8 +1,9 @@
 <div align="center">
     <h1>SPL-Meter</h1>
+    Sound Pressure Level meter for ESP-32 with MS5611 sensor and SSD1306 OLED.
 </div>
 
-Sound Pressure Level meter firmware for an ESP-based board with an MS5611 sensor and SSD1306 OLED.
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/24f39d5f-b894-4c04-a65f-d9625ae8afb4" />
 
 ## First-time setup
 
