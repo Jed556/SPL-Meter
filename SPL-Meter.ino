@@ -33,6 +33,19 @@
 #include <WiFi.h>
 #endif
 
+#if defined(ESP32)
+#include <WebServer.h>
+#include <esp_wifi.h>
+#define DASHBOARD_SERVER_AVAILABLE 1
+WebServer dashboardServer(80);
+#elif defined(ESP8266)
+#include <ESP8266WebServer.h>
+#define DASHBOARD_SERVER_AVAILABLE 1
+ESP8266WebServer dashboardServer(80);
+#else
+#define DASHBOARD_SERVER_AVAILABLE 0
+#endif
+
 #ifdef U8X8_HAVE_HW_SPI
 #include <SPI.h>
 #endif
@@ -58,6 +71,31 @@ float noiseLevel = 0;
 #define BUTTON_PIN 19
 #define BUTTON_DEBOUNCE 10
 #define BUTTON_TIMEOUT 300
+#define POWER_ON_HOLD_MS 3000
+
+// Status LED and persisted state configuration
+#if defined(LED_BUILTIN)
+#define STATUS_LED_PIN LED_BUILTIN
+#define STATUS_LED_PRESENT 1
+#else
+// ESP32-WROOM-DA variant does not define LED_BUILTIN. Do not assume GPIO2,
+// because this variant exposes antenna control pins (ANT1/ANT2) instead.
+#define STATUS_LED_PIN -1
+#define STATUS_LED_PRESENT 0
+#endif
+#define STATUS_LED_ACTIVE_LOW true
+#define STATUS_LED_BOOT_ON_MS 3000
+#define STATUS_LED_BLINK_MS 120
+#define STATUS_LED_BLINK_COUNT 3
+#define POWER_STATE_FILE "/power_state.json"
+#define WIFI_STATUS_MESSAGE_MS 3000
+#define WIFI_SETUP_TIMEOUT_MS 180000
+#define WIFI_SETUP_PREP_DELAY_MS 250
+#define WIFI_SETUP_FINALIZE_DELAY_MS 250
+#define WIFI_AUTOCONNECT_CONNECT_TIMEOUT_MS 15000
+#define WIFI_AUTOCONNECT_RETRY_MS 30000
+#define DEFAULT_AP_SSID "SPL-Meter"
+#define DEFAULT_AP_PASS "password"
 
 // MS5611 pressure sensor configuration
 #define MS5611_ADDR 0x77
@@ -67,10 +105,10 @@ float noiseLevel = 0;
 #define CMD_ADC_READ 0x00
 
 // SPL measurement constants
-#define MIN_VALID_FREQUENCY 10
-#define MAX_VALID_FREQUENCY 100
-#define MEASUREMENT_WINDOW 200
-#define HYSTERESIS_THRESHOLD 0.15
+#define MIN_VALID_FREQUENCY 5
+#define MAX_VALID_FREQUENCY 240
+#define MEASUREMENT_WINDOW 250
+#define HYSTERESIS_THRESHOLD 0.01
 #define SAMPLE_INTERVAL 2000 // microseconds
 #define P0 20e-6             // Reference pressure for SPL
 #define FILTER_SIZE 7
@@ -90,8 +128,6 @@ float noiseLevel = 0;
 
 // Flag for saving data to json
 bool shouldSaveConfig = true;
-
-// Variables to hold data from custom textboxes
 
 enum InputType
 // Custom input types
@@ -118,8 +154,8 @@ struct wmInput
 };
 
 wmInput wmInputs[] = {
-    {"apSsid", "SPL-Meter", 0, "Access Point SSID", STRING, 50, nullptr},
-    {"apPass", "password", 0, "Access Point Password", STRING, 50, nullptr},
+    {"apSsid", DEFAULT_AP_SSID, 0, "Access Point SSID", STRING, 50, nullptr},
+    {"apPass", DEFAULT_AP_PASS, 0, "Access Point Password", STRING, 50, nullptr},
 };
 
 // ***** Internal Variables ***** //
@@ -143,15 +179,41 @@ int currentFrequency = 0;
 int peakFrequency = 0;
 double splReadings[FILTER_SIZE] = {0};
 int splIndex = 0;
+bool devicePoweredOn = true;
+unsigned long powerButtonHoldStart = 0;
+bool wifiInitialized = false;
+bool wifiSetupActive = false;
+bool wifiSetupFinalizePending = false;
+bool wifiAutoConnectInProgress = false;
+const char *wifiSetupMessage = nullptr;
+unsigned long wifiSetupMessageUntil = 0;
+unsigned long wifiSetupStartedAt = 0;
+unsigned long wifiSetupFinalizeAt = 0;
+unsigned long wifiAutoConnectStartedAt = 0;
+unsigned long wifiAutoConnectRetryAfter = 0;
+bool dashboardServerRunning = false;
 
-// Define Variables for Double Click Detection
+enum ConfigPageState
+{
+  ConfigSetupIdle,
+  ConfigConnecting,
+  ConfigConnected,
+  ConfigSetupRunning
+};
+
+ConfigPageState configPageState = ConfigSetupIdle;
+
+// Define variables for click detection
 byte buttonLast;
 enum
 {
   None,
   SingleClick,
-  DoubleClick
+  DoubleClick,
+  TripleClick
 };
+unsigned long buttonClickLastMs = 0;
+byte buttonClickCount = 0;
 
 // Define Menu Options and Variables
 int itemSelected = 0; // which item in the menu is selected
@@ -160,7 +222,6 @@ int itemSelPrevious; // previous item - used in the menu screen to draw the item
 int itemSelNext;     // next item - used in the menu screen to draw next item after the selected one
 
 int currentPage = 0; // 0 = menu, 1 = sub-page
-
 // Bitmaps
 const unsigned char bitmap_logo[] PROGMEM = {0x04, 0x74, 0x67, 0x24, 0x16, 0x11, 0x54, 0x35, 0x33, 0x35, 0x45, 0x54, 0x62, 0x36, 0x23};
 
@@ -174,36 +235,94 @@ uint32_t readRawData();
 void calculateSPL();
 void detectFrequency(double pressure);
 double applyMedianFilter(double rawSPL);
+void initializeWiFi();
+void updateWmInputs(wmInput *wmInputs, int size);
+void *getWmInputValue(wmInput *wmInputs, int size, const char *key, InputType type);
+void connectCallback(int failed);
+void resetButtonClickState(void);
+void setStatusLed(bool on);
+void blinkStatusLed(byte count);
+void setWiFiSetupMessage(const char *message);
+void cancelWiFiSetup(bool showMessage);
+void finalizeWiFiSetup();
+bool hasSavedWiFiCredentials();
+void startBackgroundAutoConnect();
+void stopWiFiForPowerSave();
+void applyWiFiStartupMitigations();
+void updateConfigPageState();
+void enterConfigPage();
+const char *getConfigApSsid();
+const char *getConfigApPass();
+void startDashboardServer();
+void stopDashboardServer();
+void updateDashboardServerState();
+void handleDashboardRoot();
+void handleDashboardMetrics();
+void handleDashboardResetPeaks();
+void savePowerState();
+bool loadPowerState();
 
 // ***** Function Prototypes ***** //
 
-int checkButton(void)
-// Check button presses
+void resetButtonClickState(void)
 {
-  static unsigned long msecLast;
-  unsigned long msec = millis();
+  buttonClickLastMs = 0;
+  buttonClickCount = 0;
+}
 
-  if (msecLast && (msec - msecLast) > BUTTON_TIMEOUT)
+int checkButton(void)
+// Dedicated click event handler: returns single/double/triple click events.
+{
+  unsigned long now = millis();
+
+  // Finalize pending clicks when no new click happens within timeout.
+  if (buttonClickCount > 0 && (now - buttonClickLastMs) > BUTTON_TIMEOUT)
   {
-    msecLast = 0;
+    byte completedClicks = buttonClickCount;
+    buttonClickCount = 0;
+
+    if (completedClicks >= 3)
+    {
+      return TripleClick;
+    }
+    else if (completedClicks == 2)
+    {
+      return DoubleClick;
+    }
     return SingleClick;
   }
 
   byte button = digitalRead(BUTTON_PIN);
   if (buttonLast != button)
   {
-    buttonLast = button;
     delay(BUTTON_DEBOUNCE); // **** debounce
+    byte debouncedButton = digitalRead(BUTTON_PIN);
+    if (debouncedButton != button)
+    {
+      return None;
+    }
 
-    if (LOW == button)
-    { // press
-      if (msecLast)
-      { // 2nd press
-        msecLast = 0;
-        return DoubleClick;
+    buttonLast = debouncedButton;
+
+    if (debouncedButton == LOW)
+    {
+      if (buttonClickCount == 0 || (now - buttonClickLastMs) <= BUTTON_TIMEOUT)
+      {
+        buttonClickCount++;
       }
       else
-        msecLast = 0 == msec ? 1 : msec;
+      {
+        buttonClickCount = 1;
+      }
+
+      buttonClickLastMs = now;
+
+      // Triple click can be fired immediately on the third press.
+      if (buttonClickCount >= 3)
+      {
+        buttonClickCount = 0;
+        return TripleClick;
+      }
     }
   }
 
@@ -234,7 +353,7 @@ const unsigned char *bitmap_icons[NUM_MENU_ITEMS] = {
 char menu_items[NUM_MENU_ITEMS][MAX_MENU_ITEM_NAME_LEN] = {
     {"Config"},
     {"Measure"},
-    {"Reboot"},
+    {"Power"},
     {"Format"},
 };
 
@@ -249,35 +368,1012 @@ void page_intro()
   u8g2.drawStr(45, 47, "by Jed556");
 }
 
-void page_config()
+void setStatusLed(bool on)
 {
-  int checkButton();
-  if (checkButton() == DoubleClick)
+#if STATUS_LED_PRESENT
+  if (STATUS_LED_ACTIVE_LOW)
   {
-    currentPage = 0;
-  }
-
-  u8g2.setFont(u8g2_font_ncenB08_tr);
-  u8g2.setFont(u8g2_font_ncenB08_tr);
-  if (WiFi.status() == WL_CONNECTED)
-  {
-    u8g2.drawStr(0, 10, "Connected");
-    u8g2.drawStr(0, 30, WiFi.SSID().c_str());
-    u8g2.drawStr(0, 50, WiFi.localIP().toString().c_str());
+    digitalWrite(STATUS_LED_PIN, on ? LOW : HIGH);
   }
   else
   {
-    u8g2.drawStr(0, 10, "Not Connected");
-    u8g2.drawStr(0, 30, (const char *)getWmInputValue(wmInputs, wmInputsSize, "apSsid", STRING));
-    u8g2.drawStr(0, 50, WiFi.softAPIP().toString().c_str());
+    digitalWrite(STATUS_LED_PIN, on ? HIGH : LOW);
+  }
+#else
+  (void)on;
+#endif
+}
+
+void blinkStatusLed(byte count)
+{
+#if !STATUS_LED_PRESENT
+  (void)count;
+  return;
+#endif
+
+  for (byte i = 0; i < count; i++)
+  {
+    setStatusLed(true);
+    delay(STATUS_LED_BLINK_MS);
+    setStatusLed(false);
+    if (i + 1 < count)
+    {
+      delay(STATUS_LED_BLINK_MS);
+    }
+  }
+}
+
+void setWiFiSetupMessage(const char *message)
+{
+  wifiSetupMessage = message;
+  wifiSetupMessageUntil = millis() + WIFI_STATUS_MESSAGE_MS;
+}
+
+void cancelWiFiSetup(bool showMessage)
+{
+  wifiSetupFinalizePending = false;
+  wifiSetupFinalizeAt = 0;
+  wifiAutoConnectInProgress = false;
+  wifiAutoConnectStartedAt = 0;
+  wifiAutoConnectRetryAfter = 0;
+
+  if (wifiSetupActive)
+  {
+    wm.stopConfigPortal();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    wifiSetupActive = false;
+    wifiSetupStartedAt = 0;
+    updateConfigPageState();
+  }
+
+  if (showMessage)
+  {
+    setWiFiSetupMessage("Setup canceled");
+  }
+
+  if (devicePoweredOn)
+  {
+    startBackgroundAutoConnect();
+  }
+}
+
+void finalizeWiFiSetup()
+{
+  wm.stopConfigPortal();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  wifiAutoConnectInProgress = false;
+  wifiAutoConnectStartedAt = 0;
+  wifiAutoConnectRetryAfter = 0;
+  wifiSetupFinalizePending = false;
+  wifiSetupFinalizeAt = 0;
+}
+
+bool hasSavedWiFiCredentials()
+{
+#if defined(ESP32)
+  wifi_config_t staConfig = {};
+  if (esp_wifi_get_config(WIFI_IF_STA, &staConfig) == ESP_OK)
+  {
+    return staConfig.sta.ssid[0] != '\0';
+  }
+  return false;
+#else
+  return WiFi.SSID().length() > 0;
+#endif
+}
+
+void startBackgroundAutoConnect()
+{
+  if (!devicePoweredOn || wifiSetupActive || wifiSetupFinalizePending || wifiAutoConnectInProgress)
+  {
+    return;
+  }
+
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    wifiAutoConnectInProgress = false;
+    wifiAutoConnectStartedAt = 0;
+    wifiAutoConnectRetryAfter = 0;
+    return;
+  }
+
+  WiFi.mode(WIFI_STA);
+  if (!hasSavedWiFiCredentials())
+  {
+    wifiAutoConnectInProgress = false;
+    wifiAutoConnectStartedAt = 0;
+    wifiAutoConnectRetryAfter = 0;
+    return;
+  }
+
+  wifiInitialized = true;
+#if defined(ESP32) || defined(ESP8266)
+  WiFi.setAutoReconnect(true);
+#endif
+  WiFi.begin();
+
+  wifiAutoConnectInProgress = true;
+  wifiAutoConnectStartedAt = millis();
+  wifiAutoConnectRetryAfter = 0;
+}
+
+void updateBackgroundAutoConnect()
+{
+  if (!devicePoweredOn || wifiSetupActive || wifiSetupFinalizePending)
+  {
+    wifiAutoConnectInProgress = false;
+    wifiAutoConnectStartedAt = 0;
+    return;
+  }
+
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    wifiAutoConnectInProgress = false;
+    wifiAutoConnectStartedAt = 0;
+    wifiAutoConnectRetryAfter = 0;
+    return;
+  }
+
+  if (!hasSavedWiFiCredentials())
+  {
+    wifiAutoConnectInProgress = false;
+    wifiAutoConnectStartedAt = 0;
+    wifiAutoConnectRetryAfter = 0;
+    return;
+  }
+
+  unsigned long now = millis();
+  if (!wifiAutoConnectInProgress)
+  {
+    if (wifiAutoConnectRetryAfter == 0 || now >= wifiAutoConnectRetryAfter)
+    {
+      startBackgroundAutoConnect();
+    }
+    return;
+  }
+
+  if (wifiAutoConnectStartedAt != 0 && (now - wifiAutoConnectStartedAt) >= WIFI_AUTOCONNECT_CONNECT_TIMEOUT_MS)
+  {
+    WiFi.disconnect();
+    wifiAutoConnectInProgress = false;
+    wifiAutoConnectStartedAt = 0;
+    wifiAutoConnectRetryAfter = now + WIFI_AUTOCONNECT_RETRY_MS;
+  }
+}
+
+void stopWiFiForPowerSave()
+{
+  stopDashboardServer();
+  wifiSetupFinalizePending = false;
+  wifiSetupFinalizeAt = 0;
+  wifiAutoConnectInProgress = false;
+  wifiAutoConnectStartedAt = 0;
+  wifiAutoConnectRetryAfter = 0;
+  cancelWiFiSetup(false);
+
+  WiFi.disconnect();
+#if defined(ESP32) || defined(ESP8266)
+  WiFi.mode(WIFI_OFF);
+#endif
+
+  wifiInitialized = false;
+}
+
+void applyWiFiStartupMitigations()
+{
+#if defined(ESP32)
+  // Lowering TX power helps reduce brownout spikes on battery-powered setups.
+#if defined(WIFI_POWER_8_5dBm)
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+#elif defined(WIFI_POWER_11dBm)
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+#endif
+#elif defined(ESP8266)
+  WiFi.setOutputPower(10.0f);
+#endif
+
+  delay(WIFI_SETUP_PREP_DELAY_MS);
+}
+
+const char *getConfigApSsid()
+{
+  const char *apSsid = (const char *)getWmInputValue(wmInputs, wmInputsSize, "apSsid", STRING);
+  if (apSsid && strlen(apSsid) > 0)
+  {
+    return apSsid;
+  }
+  return DEFAULT_AP_SSID;
+}
+
+const char *getConfigApPass()
+{
+  const char *apPass = (const char *)getWmInputValue(wmInputs, wmInputsSize, "apPass", STRING);
+  if (apPass && strlen(apPass) >= 8)
+  {
+    return apPass;
+  }
+  return DEFAULT_AP_PASS;
+}
+
+void handleDashboardRoot()
+{
+#if DASHBOARD_SERVER_AVAILABLE
+  static const char page[] PROGMEM = R"rawliteral(
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SPL Meter Dashboard</title>
+  <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; padding: 16px; background: #0f1115; color: #e9eef5; min-height: 100vh; display: flex; flex-direction: column; box-sizing: border-box; }
+    .header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    h2 { margin: 0; }
+    .toolbar { display: flex; gap: 8px; }
+    .btn { background: #1e293b; color: #e9eef5; border: 1px solid #334155; border-radius: 8px; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
+    .btn:hover { background: #273549; }
+    .btn:disabled { opacity: 0.6; cursor: wait; }
+    .github-btn { background: #111827; border-color: #334155; gap: 8px; }
+    .github-btn:hover { background: #1f2937; }
+    .github-icon { width: 16px; height: 16px; display: block; filter: brightness(0) invert(1); }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 12px; }
+    .card { background: #171b22; border: 1px solid #263140; border-radius: 10px; padding: 12px; min-width: 0; }
+    .label { font-size: 12px; color: #8ea1b6; margin-bottom: 4px; }
+    .section-title { font-size: 17px; font-weight: 800; color: #dbeafe; margin: 18px 0 10px; letter-spacing: 0.2px; }
+    .chart-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 20px; margin-bottom: 8px; }
+    .chart-controls { display: flex; gap: 6px; flex-wrap: wrap; }
+    .icon-btn { width: 36px; height: 34px; justify-content: center; padding: 0; }
+    .material-icons { font-family: 'Material Icons'; font-size: 20px; line-height: 1; user-select: none; }
+    .chart-panel { margin-bottom: 16px; }
+    .value { font-size: 22px; font-weight: 700; }
+    .bar-wrap { background: #202735; border-radius: 999px; overflow: hidden; height: 14px; border: 1px solid #2f3a4c; }
+    .bar { height: 100%; width: 0%; background: linear-gradient(90deg, #0ea5e9, #22c55e, #eab308, #ef4444); transition: width 0.2s linear; }
+    canvas { width: 100%; background: #131922; border: 1px solid #2f3a4c; border-radius: 10px; display: block; }
+    #splChart { height: 220px; }
+    #freqChart { height: 180px; }
+    #splRange, #freqRange { margin-top: 8px; font-size: 12px; color: #8ea1b6; }
+    .bottom-actions { margin-top: 12px; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+    #status { margin-top: auto; padding-top: 10px; font-size: 12px; color: #8ea1b6; }
+    .tooltip {
+      position: fixed;
+      pointer-events: none;
+      display: none;
+      z-index: 1000;
+      background: #0b1220;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      color: #e9eef5;
+      box-shadow: 0 8px 16px rgba(0, 0, 0, 0.35);
+      min-width: 138px;
+    }
+    .tooltip-time { color: #93c5fd; margin-bottom: 4px; font-weight: 700; }
+    canvas:fullscreen { width: 100vw; height: 100vh; border-radius: 0; border: none; background: #0a0f17; }
+    canvas:-webkit-full-screen { width: 100vw; height: 100vh; border-radius: 0; border: none; background: #0a0f17; }
+    @media (max-width: 640px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .chart-header { align-items: center; flex-direction: row; }
+      .chart-controls { margin-left: auto; justify-content: flex-end; }
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h2>SPL Meter</h2>
+    <div class="toolbar">
+      <a class="btn github-btn" href="https://github.com/Jed556/SPL-Meter" target="_blank" rel="noopener noreferrer" aria-label="Open GitHub repository">
+        <img class="github-icon" src="https://github.githubassets.com/favicons/favicon-dark.svg" alt="" aria-hidden="true" />
+        <span>Jed556/SPL-Meter</span>
+      </a>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="card"><div class="label">Current SPL</div><div class="value" id="spl">0.0 dB</div></div>
+    <div class="card"><div class="label">Peak SPL</div><div class="value" id="peak">0.0 dB</div></div>
+    <div class="card"><div class="label">Current Frequency</div><div class="value" id="freq">0 Hz</div></div>
+    <div class="card"><div class="label">Peak Frequency</div><div class="value" id="pfreq">0 Hz</div></div>
+  </div>
+
+  <div class="section-title">SPL Bar (0-180 dB)</div>
+  <div class="bar-wrap"><div id="bar" class="bar"></div></div>
+
+  <div class="chart-header">
+    <div class="section-title" style="margin:0;">Historical SPL</div>
+    <div class="chart-controls">
+      <button id="splZoomOutBtn" class="btn icon-btn" type="button" aria-label="Zoom out SPL graph" title="Zoom out SPL graph"><span class="material-icons" aria-hidden="true">remove</span></button>
+      <button id="splZoomInBtn" class="btn icon-btn" type="button" aria-label="Zoom in SPL graph" title="Zoom in SPL graph"><span class="material-icons" aria-hidden="true">add</span></button>
+      <button id="splFullBtn" class="btn icon-btn" type="button" aria-label="Fullscreen SPL graph" title="Fullscreen SPL graph"><span id="splFullIcon" class="material-icons" aria-hidden="true">fullscreen</span></button>
+    </div>
+  </div>
+  <div class="chart-panel">
+    <canvas id="splChart"></canvas>
+    <div id="splRange">SPL Range: -- dB</div>
+  </div>
+
+  <div class="chart-header">
+    <div class="section-title" style="margin:0;">Historical Frequency</div>
+    <div class="chart-controls">
+      <button id="freqZoomOutBtn" class="btn icon-btn" type="button" aria-label="Zoom out frequency graph" title="Zoom out frequency graph"><span class="material-icons" aria-hidden="true">remove</span></button>
+      <button id="freqZoomInBtn" class="btn icon-btn" type="button" aria-label="Zoom in frequency graph" title="Zoom in frequency graph"><span class="material-icons" aria-hidden="true">add</span></button>
+      <button id="freqFullBtn" class="btn icon-btn" type="button" aria-label="Fullscreen frequency graph" title="Fullscreen frequency graph"><span id="freqFullIcon" class="material-icons" aria-hidden="true">fullscreen</span></button>
+    </div>
+  </div>
+  <div class="chart-panel">
+    <canvas id="freqChart"></canvas>
+    <div id="freqRange">Freq Range: -- Hz</div>
+  </div>
+
+  <div class="bottom-actions">
+    <button id="liveToggleBtn" class="btn icon-btn" type="button" aria-label="Pause live updates" title="Pause live updates"><span id="liveToggleIcon" class="material-icons" aria-hidden="true">pause</span></button>
+    <button id="resetPeaksBtn" class="btn" type="button">Reset Peaks</button>
+  </div>
+
+  <div id="status">Connecting...</div>
+  <div id="chartTooltip" class="tooltip" role="tooltip" aria-hidden="true"></div>
+
+  <script>
+    const splPoints = [];
+    const freqPoints = [];
+    const timePoints = [];
+    const maxPoints = 180;
+    const splEl = document.getElementById('spl');
+    const peakEl = document.getElementById('peak');
+    const freqEl = document.getElementById('freq');
+    const pfreqEl = document.getElementById('pfreq');
+    const barEl = document.getElementById('bar');
+    const liveToggleBtn = document.getElementById('liveToggleBtn');
+    const liveToggleIconEl = document.getElementById('liveToggleIcon');
+    const resetPeaksBtn = document.getElementById('resetPeaksBtn');
+    const splRangeEl = document.getElementById('splRange');
+    const freqRangeEl = document.getElementById('freqRange');
+    const statusEl = document.getElementById('status');
+    const tooltipEl = document.getElementById('chartTooltip');
+    const splChart = document.getElementById('splChart');
+    const splCtx = splChart.getContext('2d');
+    const freqChart = document.getElementById('freqChart');
+    const freqCtx = freqChart.getContext('2d');
+    const splZoomInBtn = document.getElementById('splZoomInBtn');
+    const splZoomOutBtn = document.getElementById('splZoomOutBtn');
+    const splFullBtn = document.getElementById('splFullBtn');
+    const splFullIconEl = document.getElementById('splFullIcon');
+    const freqZoomInBtn = document.getElementById('freqZoomInBtn');
+    const freqZoomOutBtn = document.getElementById('freqZoomOutBtn');
+    const freqFullBtn = document.getElementById('freqFullBtn');
+    const freqFullIconEl = document.getElementById('freqFullIcon');
+
+    let livePaused = false;
+    let splZoomFactor = 1;
+    let freqZoomFactor = 1;
+    const zoomInStep = 0.8;
+    const zoomOutStep = 1.25;
+    const minZoomFactor = 0.25;
+    const maxZoomFactor = 4;
+
+    function clamp(value, min, max) {
+      return Math.max(min, Math.min(max, Number(value) || 0));
+    }
+
+    function getAutoRange(values, absoluteMin, absoluteMax, minSpan, padding, emptyMin, emptyMax, zoomFactor) {
+      if (values.length === 0) {
+        let min = emptyMin;
+        let max = emptyMax;
+        const clampedZoom = Math.max(minZoomFactor, Math.min(maxZoomFactor, zoomFactor || 1));
+        const mid = (min + max) / 2;
+        let span = Math.max(1, (max - min) * clampedZoom);
+        span = Math.min(span, absoluteMax - absoluteMin);
+        min = mid - (span / 2);
+        max = mid + (span / 2);
+        if (min < absoluteMin) {
+          max += absoluteMin - min;
+          min = absoluteMin;
+        }
+        if (max > absoluteMax) {
+          min -= max - absoluteMax;
+          max = absoluteMax;
+        }
+        min = Math.max(absoluteMin, min);
+        max = Math.min(absoluteMax, max);
+        if (max <= min) {
+          max = Math.min(absoluteMax, min + 1);
+        }
+        return { min, max };
+      }
+
+      let min = absoluteMax;
+      let max = absoluteMin;
+      values.forEach((v) => {
+        const clamped = clamp(v, absoluteMin, absoluteMax);
+        min = Math.min(min, clamped);
+        max = Math.max(max, clamped);
+      });
+
+      min = Math.max(absoluteMin, Math.floor(min - padding));
+      max = Math.min(absoluteMax, Math.ceil(max + padding));
+
+      if ((max - min) < minSpan) {
+        const mid = (max + min) / 2;
+        min = Math.max(absoluteMin, mid - (minSpan / 2));
+        max = Math.min(absoluteMax, mid + (minSpan / 2));
+      }
+
+      if (max <= min) {
+        max = Math.min(absoluteMax, min + 1);
+      }
+
+      const clampedZoom = Math.max(minZoomFactor, Math.min(maxZoomFactor, zoomFactor || 1));
+      const mid = (max + min) / 2;
+      let zoomedSpan = Math.max(1, (max - min) * clampedZoom);
+      zoomedSpan = Math.min(zoomedSpan, absoluteMax - absoluteMin);
+      min = mid - (zoomedSpan / 2);
+      max = mid + (zoomedSpan / 2);
+
+      if (min < absoluteMin) {
+        max += absoluteMin - min;
+        min = absoluteMin;
+      }
+      if (max > absoluteMax) {
+        min -= max - absoluteMax;
+        max = absoluteMax;
+      }
+
+      min = Math.max(absoluteMin, min);
+      max = Math.min(absoluteMax, max);
+      if (max <= min) {
+        max = Math.min(absoluteMax, min + 1);
+      }
+
+      return { min, max };
+    }
+
+    function syncCanvasResolution(canvas, ctx) {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      const displayWidth = Math.max(1, Math.floor(rect.width));
+      const displayHeight = Math.max(1, Math.floor(rect.height));
+      const targetWidth = Math.max(1, Math.floor(displayWidth * dpr));
+      const targetHeight = Math.max(1, Math.floor(displayHeight * dpr));
+
+      if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+      }
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { width: displayWidth, height: displayHeight };
+    }
+
+    function drawTrend(ctx, canvas, values, color, unit, rangeEl, rangeName, rangeOptions) {
+      const size = syncCanvasResolution(canvas, ctx);
+      const w = size.width;
+      const h = size.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const range = getAutoRange(
+        values,
+        rangeOptions.absoluteMin,
+        rangeOptions.absoluteMax,
+        rangeOptions.minSpan,
+        rangeOptions.padding,
+        rangeOptions.emptyMin,
+        rangeOptions.emptyMax,
+        rangeOptions.zoomFactor
+      );
+      const span = Math.max(1, range.max - range.min);
+
+      ctx.strokeStyle = '#263140';
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#8ea1b6';
+      ctx.font = '11px Arial';
+      for (let i = 0; i <= 4; i++) {
+        const y = (h / 4) * i;
+        const label = (range.max - ((span * i) / 4)).toFixed(0) + ' ' + unit;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+        ctx.fillText(label, 4, Math.max(12, y - 2));
+      }
+
+      if (values.length >= 2) {
+        const xDiv = Math.max(1, values.length - 1);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        values.forEach((v, i) => {
+          const x = (i / xDiv) * w;
+          const clamped = clamp(v, rangeOptions.absoluteMin, rangeOptions.absoluteMax);
+          const y = h - ((clamped - range.min) / span) * h;
+          if (i === 0) {
+            ctx.moveTo(x, y);
+          }
+          else
+          {
+            ctx.lineTo(x, y);
+          }
+        });
+        ctx.stroke();
+      }
+
+      rangeEl.textContent = rangeName + ': ' + range.min.toFixed(0) + ' - ' + range.max.toFixed(0) + ' ' + unit;
+    }
+
+    function drawCharts() {
+      drawTrend(splCtx, splChart, splPoints, '#22c55e', 'dB', splRangeEl, 'SPL Range', {
+        absoluteMin: 0,
+        absoluteMax: 180,
+        minSpan: 20,
+        padding: 3,
+        emptyMin: 40,
+        emptyMax: 100,
+        zoomFactor: splZoomFactor
+      });
+
+      drawTrend(freqCtx, freqChart, freqPoints, '#60a5fa', 'Hz', freqRangeEl, 'Freq Range', {
+        absoluteMin: 0,
+        absoluteMax: 240,
+        minSpan: 20,
+        padding: 2,
+        emptyMin: 0,
+        emptyMax: 40,
+        zoomFactor: freqZoomFactor
+      });
+    }
+
+    function setLivePaused(paused) {
+      livePaused = paused;
+      liveToggleIconEl.textContent = livePaused ? 'play_arrow' : 'pause';
+      liveToggleBtn.setAttribute('aria-label', livePaused ? 'Continue live updates' : 'Pause live updates');
+      liveToggleBtn.title = livePaused ? 'Continue live updates' : 'Pause live updates';
+      if (livePaused) {
+        statusEl.textContent = 'Paused @ ' + new Date().toLocaleTimeString();
+      }
+      else {
+        tick();
+      }
+    }
+
+    function updateFullscreenIcons() {
+      const fullscreenTarget = document.fullscreenElement;
+      splFullIconEl.textContent = fullscreenTarget === splChart ? 'fullscreen_exit' : 'fullscreen';
+      freqFullIconEl.textContent = fullscreenTarget === freqChart ? 'fullscreen_exit' : 'fullscreen';
+    }
+
+    function adjustZoom(currentZoom, factor) {
+      return Math.max(minZoomFactor, Math.min(maxZoomFactor, currentZoom * factor));
+    }
+
+    async function toggleFullscreen(canvas, label) {
+      try {
+        if (document.fullscreenElement === canvas) {
+          await document.exitFullscreen();
+          return;
+        }
+
+        if (document.fullscreenElement) {
+          await document.exitFullscreen();
+        }
+
+        await canvas.requestFullscreen();
+      } catch (err) {
+        statusEl.textContent = label + ' fullscreen unavailable';
+      }
+    }
+
+    function formatTime(ms) {
+      const d = new Date(ms);
+      return d.toLocaleTimeString();
+    }
+
+    function hideTooltip() {
+      tooltipEl.style.display = 'none';
+      tooltipEl.setAttribute('aria-hidden', 'true');
+    }
+
+    function showTooltip(clientX, clientY, index) {
+      if (index < 0 || index >= splPoints.length) {
+        hideTooltip();
+        return;
+      }
+
+      const timeLabel = formatTime(timePoints[index]);
+      const splValue = clamp(splPoints[index], 0, 180).toFixed(1);
+      const freqValue = Math.round(clamp(freqPoints[index], 0, 240));
+
+      tooltipEl.innerHTML =
+        '<div class="tooltip-time">' + timeLabel + '</div>' +
+        '<div>SPL: ' + splValue + ' dB</div>' +
+        '<div>Freq: ' + freqValue + ' Hz</div>';
+      tooltipEl.style.display = 'block';
+      tooltipEl.setAttribute('aria-hidden', 'false');
+
+      let left = clientX + 12;
+      let top = clientY + 12;
+      const maxLeft = window.innerWidth - tooltipEl.offsetWidth - 8;
+      const maxTop = window.innerHeight - tooltipEl.offsetHeight - 8;
+      left = Math.max(8, Math.min(left, maxLeft));
+      top = Math.max(8, Math.min(top, maxTop));
+
+      tooltipEl.style.left = left + 'px';
+      tooltipEl.style.top = top + 'px';
+    }
+
+    function bindHover(canvas) {
+      canvas.addEventListener('mousemove', function (evt) {
+        if (splPoints.length === 0) {
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const x = evt.clientX - rect.left;
+        const ratio = Math.max(0, Math.min(1, x / rect.width));
+        const index = Math.round(ratio * (splPoints.length - 1));
+        showTooltip(evt.clientX, evt.clientY, index);
+      });
+
+      canvas.addEventListener('mouseleave', function () {
+        hideTooltip();
+      });
+
+      canvas.addEventListener('touchmove', function (evt) {
+        if (!evt.touches || evt.touches.length === 0 || splPoints.length === 0) {
+          return;
+        }
+        const touch = evt.touches[0];
+        const rect = canvas.getBoundingClientRect();
+        const x = touch.clientX - rect.left;
+        const ratio = Math.max(0, Math.min(1, x / rect.width));
+        const index = Math.round(ratio * (splPoints.length - 1));
+        showTooltip(touch.clientX, touch.clientY, index);
+      }, { passive: true });
+
+      canvas.addEventListener('touchend', hideTooltip, { passive: true });
+      canvas.addEventListener('touchcancel', hideTooltip, { passive: true });
+    }
+
+    bindHover(splChart);
+    bindHover(freqChart);
+
+    function clearHistory() {
+      splPoints.length = 0;
+      freqPoints.length = 0;
+      timePoints.length = 0;
+      drawCharts();
+      hideTooltip();
+    }
+
+    async function resetPeaks() {
+      resetPeaksBtn.disabled = true;
+      try {
+        const res = await fetch('/api/reset-peaks', {
+          method: 'POST',
+          cache: 'no-store'
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+
+        const m = await res.json();
+        peakEl.textContent = Number(m.peakSpl || 0).toFixed(1) + ' dB';
+        pfreqEl.textContent = Math.round(Number(m.peakFreq || 0)) + ' Hz';
+        clearHistory();
+        statusEl.textContent = 'Peaks reset @ ' + new Date().toLocaleTimeString();
+      } catch (err) {
+        statusEl.textContent = 'Reset failed: ' + err.message;
+      }
+
+      setTimeout(() => {
+        resetPeaksBtn.disabled = false;
+      }, 250);
+    }
+
+    resetPeaksBtn.addEventListener('click', resetPeaks);
+
+    liveToggleBtn.addEventListener('click', function () {
+      setLivePaused(!livePaused);
+    });
+
+    splZoomInBtn.addEventListener('click', function () {
+      splZoomFactor = adjustZoom(splZoomFactor, zoomInStep);
+      drawCharts();
+    });
+    splZoomOutBtn.addEventListener('click', function () {
+      splZoomFactor = adjustZoom(splZoomFactor, zoomOutStep);
+      drawCharts();
+    });
+    freqZoomInBtn.addEventListener('click', function () {
+      freqZoomFactor = adjustZoom(freqZoomFactor, zoomInStep);
+      drawCharts();
+    });
+    freqZoomOutBtn.addEventListener('click', function () {
+      freqZoomFactor = adjustZoom(freqZoomFactor, zoomOutStep);
+      drawCharts();
+    });
+    splFullBtn.addEventListener('click', function () {
+      toggleFullscreen(splChart, 'SPL');
+    });
+    freqFullBtn.addEventListener('click', function () {
+      toggleFullscreen(freqChart, 'Frequency');
+    });
+
+    async function tick() {
+      if (livePaused) {
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/metrics', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const m = await res.json();
+
+        const spl = Number(m.spl || 0);
+        splEl.textContent = spl.toFixed(1) + ' dB';
+        peakEl.textContent = Number(m.peakSpl || 0).toFixed(1) + ' dB';
+        freqEl.textContent = Math.round(Number(m.freq || 0)) + ' Hz';
+        pfreqEl.textContent = Math.round(Number(m.peakFreq || 0)) + ' Hz';
+
+        const pct = Math.max(0, Math.min(100, (spl / 180) * 100));
+        barEl.style.width = pct + '%';
+
+        splPoints.push(spl);
+        freqPoints.push(Number(m.freq || 0));
+        timePoints.push(Date.now());
+        if (splPoints.length > maxPoints)
+        {
+          splPoints.shift();
+          freqPoints.shift();
+          timePoints.shift();
+        }
+        drawCharts();
+
+        statusEl.textContent = 'Live @ ' + new Date().toLocaleTimeString();
+      } catch (err) {
+        statusEl.textContent = 'Disconnected: ' + err.message;
+      }
+    }
+
+    drawCharts();
+    tick();
+    setInterval(tick, 500);
+    window.addEventListener('resize', drawCharts);
+    document.addEventListener('fullscreenchange', function () {
+      updateFullscreenIcons();
+      drawCharts();
+    });
+    updateFullscreenIcons();
+  </script>
+</body>
+</html>
+  )rawliteral";
+
+  dashboardServer.send_P(200, "text/html", page);
+#endif
+}
+
+void handleDashboardMetrics()
+{
+#if DASHBOARD_SERVER_AVAILABLE
+  StaticJsonDocument<192> json;
+  json["spl"] = currentSPL;
+  json["peakSpl"] = peakSPL;
+  json["freq"] = currentFrequency;
+  json["peakFreq"] = peakFrequency;
+  json["poweredOn"] = devicePoweredOn;
+  json["uptimeMs"] = millis();
+
+  String payload;
+  serializeJson(json, payload);
+  dashboardServer.send(200, "application/json", payload);
+#endif
+}
+
+void handleDashboardResetPeaks()
+{
+#if DASHBOARD_SERVER_AVAILABLE
+  peakSPL = currentSPL;
+  peakFrequency = currentFrequency;
+
+  StaticJsonDocument<96> json;
+  json["ok"] = true;
+  json["peakSpl"] = peakSPL;
+  json["peakFreq"] = peakFrequency;
+
+  String payload;
+  serializeJson(json, payload);
+  dashboardServer.send(200, "application/json", payload);
+#endif
+}
+
+void startDashboardServer()
+{
+#if DASHBOARD_SERVER_AVAILABLE
+  if (dashboardServerRunning)
+  {
+    return;
+  }
+
+  static bool routesConfigured = false;
+  if (!routesConfigured)
+  {
+    dashboardServer.on("/", handleDashboardRoot);
+    dashboardServer.on("/api/metrics", HTTP_GET, handleDashboardMetrics);
+    dashboardServer.on("/api/reset-peaks", HTTP_GET, handleDashboardResetPeaks);
+    dashboardServer.on("/api/reset-peaks", HTTP_POST, handleDashboardResetPeaks);
+    routesConfigured = true;
+  }
+
+  dashboardServer.begin();
+  dashboardServerRunning = true;
+  Serial.print("Dashboard: http://");
+  Serial.println(WiFi.localIP());
+#endif
+}
+
+void stopDashboardServer()
+{
+#if DASHBOARD_SERVER_AVAILABLE
+  if (!dashboardServerRunning)
+  {
+    return;
+  }
+
+  dashboardServer.stop();
+  dashboardServerRunning = false;
+#endif
+}
+
+void updateDashboardServerState()
+{
+  bool shouldRun = devicePoweredOn && !wifiSetupActive && !wifiSetupFinalizePending && WiFi.status() == WL_CONNECTED;
+  if (shouldRun)
+  {
+    startDashboardServer();
+  }
+  else
+  {
+    stopDashboardServer();
+  }
+}
+
+void updateConfigPageState()
+{
+  if (wifiSetupActive)
+  {
+    configPageState = ConfigSetupRunning;
+  }
+  else if (WiFi.status() == WL_CONNECTED)
+  {
+    configPageState = ConfigConnected;
+  }
+  else if (hasSavedWiFiCredentials())
+  {
+    configPageState = ConfigConnecting;
+  }
+  else
+  {
+    configPageState = ConfigSetupIdle;
+  }
+}
+
+void enterConfigPage()
+{
+  updateConfigPageState();
+  currentPage = 1;
+  resetButtonClickState();
+}
+
+void initializeWiFi()
+{
+  if (wifiSetupActive)
+  {
+    return;
+  }
+
+  stopDashboardServer();
+  wifiAutoConnectInProgress = false;
+  wifiAutoConnectStartedAt = 0;
+  wifiAutoConnectRetryAfter = 0;
+
+  WiFi.mode(WIFI_STA);
+  wifiInitialized = true;
+  applyWiFiStartupMitigations();
+
+  wm.setConfigPortalBlocking(false);
+  wm.startConfigPortal(getConfigApSsid(), getConfigApPass());
+
+  wifiSetupActive = true;
+  wifiSetupFinalizePending = false;
+  wifiSetupFinalizeAt = 0;
+  wifiSetupStartedAt = millis();
+  setWiFiSetupMessage("Setup started");
+  updateConfigPageState();
+}
+
+void page_config()
+{
+  int checkButton();
+  int buttonState = checkButton();
+
+  updateConfigPageState();
+
+  if (buttonState == SingleClick)
+  {
+    if (wifiSetupActive)
+    {
+      cancelWiFiSetup(true);
+    }
+
+    currentPage = 0;
+    return;
+  }
+
+  if (buttonState == DoubleClick && (configPageState == ConfigSetupIdle || configPageState == ConfigConnecting))
+  {
+    initializeWiFi();
+    return;
+  }
+
+  u8g2.setFont(u8g2_font_ncenB08_tr);
+
+  if (configPageState == ConfigSetupRunning)
+  {
+    String apIp = WiFi.softAPIP().toString();
+    String apSsid = wm.getConfigPortalSSID();
+    if (apSsid.length() == 0)
+    {
+      apSsid = getConfigApSsid();
+    }
+
+    u8g2.drawStr(0, 10, "Setup Running");
+    u8g2.setFont(u8g2_font_6x10_tr);
+    u8g2.drawStr(0, 25, apSsid.c_str());
+    u8g2.drawStr(0, 38, apIp.c_str());
+    u8g2.drawStr(0, 52, "Single click: cancel");
+    return;
+  }
+
+  if (wifiSetupMessage && millis() < wifiSetupMessageUntil)
+  {
+    u8g2.drawStr(0, 10, wifiSetupMessage);
+  }
+
+  if (configPageState == ConfigConnected)
+  {
+    String localIp = WiFi.localIP().toString();
+    u8g2.drawStr(0, 25, "Connected");
+    u8g2.drawStr(0, 40, WiFi.SSID().c_str());
+    u8g2.drawStr(0, 52, localIp.c_str());
+  }
+  else if (configPageState == ConfigConnecting)
+  {
+    String targetSsid = WiFi.SSID();
+    u8g2.drawStr(0, 25, "Auto Connecting");
+    u8g2.setFont(u8g2_font_6x10_tr);
+    if (targetSsid.length() > 0)
+    {
+      u8g2.drawStr(0, 40, targetSsid.c_str());
+    }
+    else
+    {
+      u8g2.drawStr(0, 40, "Saved network");
+    }
+    u8g2.drawStr(0, 52, "Double click: setup");
+  }
+  else
+  {
+    u8g2.drawStr(0, 25, "WiFi Setup Idle");
+    u8g2.setFont(u8g2_font_6x10_tr);
+    u8g2.drawStr(0, 40, "Double click to");
+    u8g2.drawStr(0, 52, "start WiFi setup");
   }
 }
 
 void drawLoudnessBar(float spl)
 // Draw the loudness bar
 {
-  int clampedSPL = constrain((int)round(spl), 30, 120);
-  int barWidth = map(clampedSPL, 30, 120, 0, SCREEN_WIDTH - 2);
+  int clampedSPL = constrain((int)round(spl), 30, 180);
+  int barWidth = map(clampedSPL, 30, 180, 0, SCREEN_WIDTH - 2);
   u8g2.drawFrame(0, 40, SCREEN_WIDTH, 10);
   u8g2.drawBox(1, 41, barWidth, 8);
 }
@@ -285,26 +1381,46 @@ void drawLoudnessBar(float spl)
 void page_measure()
 {
   int checkButton();
-  if (checkButton() == DoubleClick)
+  int buttonState = checkButton();
+  if (buttonState == SingleClick)
   {
     currentPage = 0;
+    return;
+  }
+  else if (buttonState == DoubleClick || buttonState == TripleClick)
+  {
+    currentSPL = 0;
+    currentFrequency = 0;
+    peakSPL = 0;
+    peakFrequency = 0;
+    noiseLevel = 0;
+    noise = 0;
+    memset(splReadings, 0, sizeof(splReadings));
+    splIndex = 0;
+    Serial.println("Meter reset");
   }
 
-  char currentStr[20];
-  char peakStr[20];
-  char freqStr[20];
+  char currentDbStr[20];
+  char peakDbStr[20];
+  char currentHzStr[20];
+  char peakHzStr[20];
 
-  snprintf(currentStr, sizeof(currentStr), "%.1f dB", (float)currentSPL);
-  snprintf(peakStr, sizeof(peakStr), "%.1f dB", (float)peakSPL);
-  snprintf(freqStr, sizeof(freqStr), "%d Hz", currentFrequency);
+  snprintf(currentDbStr, sizeof(currentDbStr), "%.1f dB", (float)currentSPL);
+  snprintf(peakDbStr, sizeof(peakDbStr), "%.1f dB", (float)peakSPL);
+  snprintf(currentHzStr, sizeof(currentHzStr), "%d Hz", currentFrequency);
+  snprintf(peakHzStr, sizeof(peakHzStr), "%d Hz", peakFrequency);
+
+  u8g2.setFont(u8g2_font_6x10_tr);
+  u8g2.drawStr(0, 10, "Now");
+  u8g2.drawStr(64, 10, "Peak");
 
   u8g2.setFont(u8g2_font_ncenB08_tr);
-  u8g2.drawStr(0, 10, "SPL Meter");
-  u8g2.drawStr(0, 25, "Now:");
-  u8g2.drawStr(40, 25, currentStr);
-  u8g2.drawStr(0, 35, "Peak:");
-  u8g2.drawStr(40, 35, peakStr);
-  u8g2.drawStr(0, 61, freqStr);
+  u8g2.drawStr(0, 26, currentDbStr);
+  u8g2.drawStr(64, 26, peakDbStr);
+
+  u8g2.setFont(u8g2_font_6x10_tr);
+  u8g2.drawStr(0, 38, currentHzStr);
+  u8g2.drawStr(64, 38, peakHzStr);
   drawLoudnessBar((float)currentSPL);
 
   Serial.print("SPL: ");
@@ -315,21 +1431,94 @@ void page_measure()
   Serial.println(currentFrequency);
 }
 
-void page_reboot()
+void setDevicePowerState(bool powerOn)
 {
-  char str[] = "Rebooting";
-  for (int i = 0; i < 8; i++)
+  if (devicePoweredOn == powerOn)
   {
-    u8g2.clearBuffer();
-    u8g2.setFont(u8g2_font_6x10_tr);
-    u8g2.drawStr((SCREEN_WIDTH - u8g2.getStrWidth(str)) / 2, 55, str);
-    u8g2.drawCircle(64, 32, 10, U8G2_DRAW_ALL);
-    u8g2.drawLine(64, 32, 64 + 10 * cos(i * 3.14 / 4), 32 + 10 * sin(i * 3.14 / 4));
-    u8g2.sendBuffer();
-    delay(250); // Adjust delay for desired spinning speed
-    yield();
+    return;
   }
-  ESP.restart(); // Restart the ESP microcontroller
+
+  blinkStatusLed(STATUS_LED_BLINK_COUNT);
+  devicePoweredOn = powerOn;
+  currentPage = 0;
+  powerButtonHoldStart = 0;
+
+  if (!powerOn)
+  {
+    stopWiFiForPowerSave();
+    currentSPL = 0;
+    currentFrequency = 0;
+    u8g2.clearBuffer();
+    u8g2.sendBuffer();
+    u8g2.setPowerSave(1);
+  }
+  else
+  {
+    u8g2.setPowerSave(0);
+    peakSPL = 0;
+    peakFrequency = 0;
+    memset(splReadings, 0, sizeof(splReadings));
+    splIndex = 0;
+    startBackgroundAutoConnect();
+  }
+
+  // Reset button edge tracking to avoid stale click/hold states after a toggle.
+  buttonLast = digitalRead(BUTTON_PIN);
+  resetButtonClickState();
+  savePowerState();
+}
+
+void page_power()
+{
+  int checkButton();
+  int buttonState = checkButton();
+  if (buttonState == SingleClick)
+  {
+    currentPage = 0;
+    return;
+  }
+
+  if (buttonState == TripleClick)
+  {
+    ESP.restart();
+    return;
+  }
+
+  if (buttonState == DoubleClick)
+  {
+    setDevicePowerState(false);
+    return;
+  }
+
+  u8g2.setFont(u8g2_font_ncenB08_tr);
+  u8g2.drawStr(0, 12, "Power: ON");
+  u8g2.setFont(u8g2_font_6x10_tr);
+  u8g2.drawStr(0, 34, "Double click: OFF");
+  u8g2.drawStr(0, 48, "Triple click: Reboot");
+}
+
+void page_power_off()
+{
+  bool pressed = digitalRead(BUTTON_PIN) == LOW;
+
+  if (pressed)
+  {
+    if (powerButtonHoldStart == 0)
+    {
+      powerButtonHoldStart = millis();
+    }
+  }
+  else
+  {
+    powerButtonHoldStart = 0;
+  }
+
+  unsigned long heldMs = powerButtonHoldStart == 0 ? 0 : millis() - powerButtonHoldStart;
+
+  if (heldMs >= POWER_ON_HOLD_MS)
+  {
+    setDevicePowerState(true);
+  }
 }
 
 void page_format()
@@ -356,7 +1545,7 @@ void page_format()
 void (*displayPages[8])() = {
     page_config,
     page_measure,
-    page_reboot,
+    page_power,
     page_format,
 };
 
@@ -380,7 +1569,14 @@ void pageMenu()
     }
     else if (buttonState == DoubleClick && currentPage == 0)
     {
-      currentPage = 1;
+      if (itemSelected == 0)
+      {
+        enterConfigPage();
+      }
+      else
+      {
+        currentPage = 1;
+      }
       // menu items screen --> sub-page screen
     }
 
@@ -516,6 +1712,7 @@ void detectFrequency(double pressure)
   static bool isAboveZero = false;
   static double previousSamples[3] = {0};
   static double displayedFreq = 0;
+  static double acEnvelope = 0;
 
   unsigned long currentMicros = micros();
 
@@ -530,8 +1727,10 @@ void detectFrequency(double pressure)
   previousSamples[0] = pressure - meanPressure;
 
   double pressureAC = (previousSamples[0] + previousSamples[1] + previousSamples[2]) / 3.0;
+  acEnvelope = (acEnvelope * 0.95) + (fabs(pressureAC) * 0.05);
+  double dynamicThreshold = max((double)HYSTERESIS_THRESHOLD, acEnvelope * 0.35);
 
-  if (!isAboveZero && pressureAC > HYSTERESIS_THRESHOLD)
+  if (!isAboveZero && pressureAC > dynamicThreshold)
   {
     isAboveZero = true;
     unsigned long now = currentMicros;
@@ -541,7 +1740,7 @@ void detectFrequency(double pressure)
       double period = (now - lastCrossTime) / 1000000.0;
       if (period > 0)
       {
-        double instantFreq = 1.0 / (2 * period);
+        double instantFreq = 1.0 / period;
         if (instantFreq >= MIN_VALID_FREQUENCY && instantFreq <= MAX_VALID_FREQUENCY)
         {
           accumulatedFrequency += instantFreq;
@@ -551,7 +1750,7 @@ void detectFrequency(double pressure)
     }
     lastCrossTime = now;
   }
-  else if (isAboveZero && pressureAC < -HYSTERESIS_THRESHOLD)
+  else if (isAboveZero && pressureAC < -dynamicThreshold)
   {
     isAboveZero = false;
   }
@@ -563,6 +1762,11 @@ void detectFrequency(double pressure)
       double avgFreq = accumulatedFrequency / frequencySamples;
       displayedFreq = (displayedFreq * 0.7) + (round(avgFreq) * 0.3);
       currentFrequency = round(displayedFreq);
+
+      if (currentFrequency >= MIN_VALID_FREQUENCY && currentFrequency <= MAX_VALID_FREQUENCY && currentFrequency > peakFrequency)
+      {
+        peakFrequency = currentFrequency;
+      }
     }
     else
     {
@@ -606,10 +1810,9 @@ void calculateSPL()
       currentSPL = max(0.0, filteredSPL);
       noiseLevel = (float)currentSPL;
 
-      if (currentSPL > peakSPL && currentFrequency >= MIN_VALID_FREQUENCY && currentFrequency <= MAX_VALID_FREQUENCY)
+      if (currentSPL > peakSPL)
       {
         peakSPL = currentSPL;
-        peakFrequency = currentFrequency;
       }
     }
 
@@ -781,6 +1984,51 @@ bool loadConfigFile(wmInput *wmInputs, int size)
   return false;
 }
 
+void savePowerState()
+{
+  StaticJsonDocument<64> json;
+  json["powerOn"] = devicePoweredOn;
+
+  File stateFile = SPIFFS.open(POWER_STATE_FILE, "w");
+  if (!stateFile)
+  {
+    Serial.println("Failed to open power state file for writing");
+    return;
+  }
+
+  if (serializeJson(json, stateFile) == 0)
+  {
+    Serial.println("Failed to write power state file");
+  }
+  stateFile.close();
+}
+
+bool loadPowerState()
+{
+  if (!SPIFFS.exists(POWER_STATE_FILE))
+  {
+    return false;
+  }
+
+  File stateFile = SPIFFS.open(POWER_STATE_FILE, "r");
+  if (!stateFile)
+  {
+    return false;
+  }
+
+  StaticJsonDocument<64> json;
+  DeserializationError error = deserializeJson(json, stateFile);
+  stateFile.close();
+
+  if (error || !json.containsKey("powerOn"))
+  {
+    return false;
+  }
+
+  devicePoweredOn = json["powerOn"].as<bool>();
+  return true;
+}
+
 void saveConfigCallback()
 // Callback notifying us of the need to save configuration
 {
@@ -797,19 +2045,14 @@ void saveParamsCallback()
   }
 }
 
-void connectCallback(int failed = 0)
+void connectCallback(int failed)
 // Called when trying to connect to WiFi
 {
-  u8g2.clearBuffer();
-  page_config();
-  u8g2.sendBuffer();
-
   if (failed == 1)
   {
     Serial.println("Failed to connect to WiFi and hit timeout");
-    delay(3000);
-    ESP.restart(); // Reset on failure
-    delay(5000);
+    Serial.println("Double click Config to retry setup");
+    return;
   }
   Serial.println("");
 
@@ -850,11 +2093,17 @@ void configModeCallback(WiFiManager *myWiFiManager)
 
 void setup()
 {
-  // Change to true when testing to force run configuration
-  bool forceConfig = DEVELOPMENT_MODE;
+#if STATUS_LED_PRESENT
+  // Setup status LED and keep it on for a short boot indication.
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  unsigned long bootLedStartMs = millis();
+  setStatusLed(true);
+#endif
 
   // Setup button
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+  buttonLast = digitalRead(BUTTON_PIN);
+  resetButtonClickState();
 
   Wire.begin();
 
@@ -862,11 +2111,13 @@ void setup()
   bool spiffsSetup = loadConfigFile(wmInputs, wmInputsSize);
   if (!spiffsSetup)
   {
-    Serial.println(F("Forcing config mode as there is no saved config"));
-    forceConfig = true;
+    Serial.println(F("No saved config file found, using defaults"));
   }
 
-  WiFi.mode(WIFI_STA); // Explicitly set WiFi mode
+  if (!loadPowerState())
+  {
+    savePowerState();
+  }
 
   // Setup OLED
   u8g2.setColorIndex(1); // set the color to white
@@ -875,6 +2126,16 @@ void setup()
   u8g2.clearBuffer();
   page_intro();
   u8g2.sendBuffer();
+  delay(2000);
+
+#if STATUS_LED_PRESENT
+  unsigned long bootLedElapsedMs = millis() - bootLedStartMs;
+  if (bootLedElapsedMs < STATUS_LED_BOOT_ON_MS)
+  {
+    delay(STATUS_LED_BOOT_ON_MS - bootLedElapsedMs);
+  }
+  setStatusLed(false);
+#endif
 
   // Setup Serial monitor
   Serial.begin(115200);
@@ -901,22 +2162,24 @@ void setup()
   // Custom elements
   buildWmInputs(wmInputs, wmInputsSize);
 
-  if (forceConfig) // Run configuration is needed
+  if (!devicePoweredOn)
   {
-    if (!wm.startConfigPortal((const char *)getWmInputValue(wmInputs, wmInputsSize, "apSsid", STRING), (const char *)getWmInputValue(wmInputs, wmInputsSize, "apPass", STRING)))
-    {
-      connectCallback(1);
-    }
+    stopWiFiForPowerSave();
+  }
+
+  if (devicePoweredOn)
+  {
+    u8g2.setPowerSave(0);
+    startBackgroundAutoConnect();
   }
   else
   {
-    if (!wm.autoConnect((const char *)getWmInputValue(wmInputs, wmInputsSize, "apSsid", STRING), (const char *)getWmInputValue(wmInputs, wmInputsSize, "apPass", STRING)))
-    {
-      connectCallback(1);
-    }
+    u8g2.clearBuffer();
+    u8g2.sendBuffer();
+    u8g2.setPowerSave(1);
   }
 
-  connectCallback();
+  Serial.println("WiFi setup is manual. Open Config tab and double click to start setup.");
 
   // Update and display user config values
   updateWmInputs(wmInputs, wmInputsSize);
@@ -943,12 +2206,64 @@ void setup()
 
 void loop()
 {
-  calculateSPL();
-  noise = noiseLevel;
+  updateBackgroundAutoConnect();
+  updateDashboardServerState();
 
-  u8g2.clearBuffer(); // clear buffer for storing display content in RAM
+  if (dashboardServerRunning)
+  {
+#if DASHBOARD_SERVER_AVAILABLE
+    dashboardServer.handleClient();
+#endif
+  }
 
-  pageMenu(); // draw the menu screen
+  if (devicePoweredOn && wifiSetupActive)
+  {
+    wm.process();
 
-  u8g2.sendBuffer(); // send buffer from RAM to display controller
+    if (WiFi.status() == WL_CONNECTED)
+    {
+      wifiSetupActive = false;
+      wifiSetupStartedAt = 0;
+      wifiSetupFinalizePending = true;
+      wifiSetupFinalizeAt = millis();
+      updateWmInputs(wmInputs, wmInputsSize);
+      setWiFiSetupMessage("Setup complete");
+      connectCallback(0);
+      updateConfigPageState();
+    }
+    else if ((millis() - wifiSetupStartedAt) > WIFI_SETUP_TIMEOUT_MS)
+    {
+      cancelWiFiSetup(false);
+      setWiFiSetupMessage("Setup timeout");
+      connectCallback(1);
+    }
+  }
+
+  if (wifiSetupFinalizePending && (millis() - wifiSetupFinalizeAt) >= WIFI_SETUP_FINALIZE_DELAY_MS)
+  {
+    finalizeWiFiSetup();
+  }
+
+  if (devicePoweredOn)
+  {
+    if (!wifiSetupActive)
+    {
+      calculateSPL();
+      noise = noiseLevel;
+    }
+    else
+    {
+      noise = 0;
+    }
+
+    u8g2.clearBuffer(); // clear buffer for storing display content in RAM
+    pageMenu();         // draw the menu screen
+    u8g2.sendBuffer();  // send buffer from RAM to display controller
+  }
+  else
+  {
+    noise = 0;
+    page_power_off();
+    delay(20);
+  }
 }
