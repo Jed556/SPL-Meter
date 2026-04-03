@@ -177,6 +177,7 @@ double peakSPL = 0;
 double meanPressure = 0;
 int currentFrequency = 0;
 int peakFrequency = 0;
+uint32_t peakResetCounter = 0;
 double splReadings[FILTER_SIZE] = {0};
 int splIndex = 0;
 bool devicePoweredOn = true;
@@ -256,6 +257,7 @@ const char *getConfigApPass();
 void startDashboardServer();
 void stopDashboardServer();
 void updateDashboardServerState();
+void recordPeakResetEvent();
 void handleDashboardRoot();
 void handleDashboardMetrics();
 void handleDashboardResetPeaks();
@@ -268,6 +270,11 @@ void resetButtonClickState(void)
 {
   buttonClickLastMs = 0;
   buttonClickCount = 0;
+}
+
+void recordPeakResetEvent()
+{
+  ++peakResetCounter;
 }
 
 int checkButton(void)
@@ -614,6 +621,7 @@ void handleDashboardRoot()
     h2 { margin: 0; }
     .toolbar { display: flex; gap: 8px; }
     .btn { background: #1e293b; color: #e9eef5; border: 1px solid #334155; border-radius: 8px; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
+    .btn-with-icon { gap: 6px; }
     .btn:hover { background: #273549; }
     .btn:disabled { opacity: 0.6; cursor: wait; }
     .github-btn { background: #111827; border-color: #334155; gap: 8px; }
@@ -625,8 +633,9 @@ void handleDashboardRoot()
     .section-title { font-size: 17px; font-weight: 800; color: #dbeafe; margin: 18px 0 10px; letter-spacing: 0.2px; }
     .chart-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 20px; margin-bottom: 8px; }
     .chart-controls { display: flex; gap: 6px; flex-wrap: wrap; }
-    .icon-btn { width: 36px; height: 34px; justify-content: center; padding: 0; }
+    .icon-btn { width: 36px; height: 36px; justify-content: center; padding: 0; }
     .material-icons { font-family: 'Material Icons'; font-size: 20px; line-height: 1; user-select: none; }
+    .icon-btn .material-icons { display: block; line-height: 1.1; }
     .chart-panel { margin-bottom: 16px; }
     .value { font-size: 22px; font-weight: 700; }
     .bar-wrap { background: #202735; border-radius: 999px; overflow: hidden; height: 14px; border: 1px solid #2f3a4c; }
@@ -641,7 +650,7 @@ void handleDashboardRoot()
       position: fixed;
       pointer-events: none;
       display: none;
-      z-index: 1000;
+      z-index: 1300;
       background: #0b1220;
       border: 1px solid #334155;
       border-radius: 8px;
@@ -652,12 +661,108 @@ void handleDashboardRoot()
       min-width: 138px;
     }
     .tooltip-time { color: #93c5fd; margin-bottom: 4px; font-weight: 700; }
+    .tooltip-reset { color: #ef4444; margin-bottom: 4px; font-weight: 700; }
+    .fullscreen-controls {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      display: none;
+      gap: 6px;
+      z-index: 1200;
+      opacity: 0.45;
+      transition: opacity 0.18s ease;
+    }
+    .fullscreen-controls.active { display: flex; }
+    .fullscreen-controls:hover {
+      opacity: 0.95;
+    }
+    .fullscreen-controls .btn {
+      background: rgba(30, 41, 59, 0.72);
+      border-color: rgba(148, 163, 184, 0.55);
+      opacity: 1;
+    }
+    .fullscreen-controls .btn:hover {
+      background: #273549;
+    }
+    .fullscreen-stats {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      display: none;
+      z-index: 1200;
+      opacity: 0.45;
+      pointer-events: auto;
+      padding: 8px 10px;
+      max-width: calc(100vw - 184px);
+      border-radius: 10px;
+      border: 1px solid rgba(148, 163, 184, 0.40);
+      background: rgba(2, 6, 23, 0.50);
+      transition: opacity 0.18s ease;
+      color: #e2e8f0;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.1px;
+      line-height: 1.35;
+    }
+    .fullscreen-stats .fs-stats-title { font-weight: 800; color: #bfdbfe; margin-bottom: 2px; }
+    .fullscreen-stats .fs-stats-row { display: block; }
+    .fullscreen-stats.active { display: block; }
     canvas:fullscreen { width: 100vw; height: 100vh; border-radius: 0; border: none; background: #0a0f17; }
     canvas:-webkit-full-screen { width: 100vw; height: 100vh; border-radius: 0; border: none; background: #0a0f17; }
+    body.fs-mode { padding: 0; overflow: hidden; }
+    body.fs-mode .header,
+    body.fs-mode .kpi-grid,
+    body.fs-mode .section-title,
+    body.fs-mode .chart-header,
+    body.fs-mode .bar-wrap,
+    body.fs-mode .bottom-actions,
+    body.fs-mode #status {
+      display: none !important;
+    }
+    body.fs-mode #splPanel,
+    body.fs-mode #freqPanel {
+      position: fixed;
+      inset: 0;
+      margin: 0;
+      z-index: 1100;
+      background: #0a0f17;
+      display: none;
+    }
+    body.fs-mode.fs-spl #splPanel { display: block; }
+    body.fs-mode.fs-freq #freqPanel { display: block; }
+    body.fs-mode #splPanel canvas,
+    body.fs-mode #freqPanel canvas {
+      width: 100%;
+      height: 100%;
+      border: none;
+      border-radius: 0;
+      background: #0a0f17;
+    }
+    body.fs-mode #splRange,
+    body.fs-mode #freqRange {
+      position: fixed;
+      left: 12px;
+      bottom: 12px;
+      margin: 0;
+      z-index: 1190;
+      pointer-events: auto;
+      opacity: 0.45;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: rgba(2, 6, 23, 0.50);
+      border: 1px solid rgba(148, 163, 184, 0.40);
+      transition: opacity 0.18s ease;
+    }
+    .fullscreen-stats.active:hover,
+    body.fs-mode #splRange:hover,
+    body.fs-mode #freqRange:hover {
+      opacity: 0.95;
+    }
     @media (max-width: 640px) {
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .chart-header { align-items: center; flex-direction: row; }
       .chart-controls { margin-left: auto; justify-content: flex-end; }
+      .fullscreen-stats { font-size: 11px; }
     }
   </style>
 </head>
@@ -690,7 +795,7 @@ void handleDashboardRoot()
       <button id="splFullBtn" class="btn icon-btn" type="button" aria-label="Fullscreen SPL graph" title="Fullscreen SPL graph"><span id="splFullIcon" class="material-icons" aria-hidden="true">fullscreen</span></button>
     </div>
   </div>
-  <div class="chart-panel">
+  <div id="splPanel" class="chart-panel">
     <canvas id="splChart"></canvas>
     <div id="splRange">SPL Range: -- dB</div>
   </div>
@@ -703,23 +808,34 @@ void handleDashboardRoot()
       <button id="freqFullBtn" class="btn icon-btn" type="button" aria-label="Fullscreen frequency graph" title="Fullscreen frequency graph"><span id="freqFullIcon" class="material-icons" aria-hidden="true">fullscreen</span></button>
     </div>
   </div>
-  <div class="chart-panel">
+  <div id="freqPanel" class="chart-panel">
     <canvas id="freqChart"></canvas>
     <div id="freqRange">Freq Range: -- Hz</div>
   </div>
 
   <div class="bottom-actions">
     <button id="liveToggleBtn" class="btn icon-btn" type="button" aria-label="Pause live updates" title="Pause live updates"><span id="liveToggleIcon" class="material-icons" aria-hidden="true">pause</span></button>
-    <button id="resetPeaksBtn" class="btn" type="button">Reset Peaks</button>
+    <button id="clearGraphsBtn" class="btn btn-with-icon" type="button"><span class="material-icons" aria-hidden="true">delete_sweep</span><span>Clear Graphs</span></button>
+    <button id="resetPeaksBtn" class="btn btn-with-icon" type="button"><span class="material-icons" aria-hidden="true">restart_alt</span><span>Reset Peaks</span></button>
   </div>
 
   <div id="status">Connecting...</div>
   <div id="chartTooltip" class="tooltip" role="tooltip" aria-hidden="true"></div>
+  <div id="fullscreenChartStats" class="fullscreen-stats" aria-hidden="true"></div>
+  <div id="fullscreenChartControls" class="fullscreen-controls" aria-hidden="true">
+    <button id="fsLiveToggleBtn" class="btn icon-btn" type="button" aria-label="Pause live updates" title="Pause live updates"><span id="fsLiveToggleIcon" class="material-icons" aria-hidden="true">pause</span></button>
+    <button id="fsClearGraphsBtn" class="btn icon-btn" type="button" aria-label="Clear graph history" title="Clear graph history"><span class="material-icons" aria-hidden="true">delete_sweep</span></button>
+    <button id="fsResetPeaksBtn" class="btn icon-btn" type="button" aria-label="Reset peaks" title="Reset peaks"><span class="material-icons" aria-hidden="true">restart_alt</span></button>
+    <button id="fsZoomOutBtn" class="btn icon-btn" type="button" aria-label="Zoom out graph" title="Zoom out graph"><span class="material-icons" aria-hidden="true">remove</span></button>
+    <button id="fsZoomInBtn" class="btn icon-btn" type="button" aria-label="Zoom in graph" title="Zoom in graph"><span class="material-icons" aria-hidden="true">add</span></button>
+    <button id="fsExitBtn" class="btn icon-btn" type="button" aria-label="Exit fullscreen" title="Exit fullscreen"><span class="material-icons" aria-hidden="true">fullscreen_exit</span></button>
+  </div>
 
   <script>
     const splPoints = [];
     const freqPoints = [];
     const timePoints = [];
+    const resetEventPoints = [];
     const maxPoints = 180;
     const splEl = document.getElementById('spl');
     const peakEl = document.getElementById('peak');
@@ -728,11 +844,14 @@ void handleDashboardRoot()
     const barEl = document.getElementById('bar');
     const liveToggleBtn = document.getElementById('liveToggleBtn');
     const liveToggleIconEl = document.getElementById('liveToggleIcon');
+    const clearGraphsBtn = document.getElementById('clearGraphsBtn');
     const resetPeaksBtn = document.getElementById('resetPeaksBtn');
     const splRangeEl = document.getElementById('splRange');
     const freqRangeEl = document.getElementById('freqRange');
     const statusEl = document.getElementById('status');
     const tooltipEl = document.getElementById('chartTooltip');
+    const splPanel = document.getElementById('splPanel');
+    const freqPanel = document.getElementById('freqPanel');
     const splChart = document.getElementById('splChart');
     const splCtx = splChart.getContext('2d');
     const freqChart = document.getElementById('freqChart');
@@ -745,6 +864,15 @@ void handleDashboardRoot()
     const freqZoomOutBtn = document.getElementById('freqZoomOutBtn');
     const freqFullBtn = document.getElementById('freqFullBtn');
     const freqFullIconEl = document.getElementById('freqFullIcon');
+    const fullscreenChartStatsEl = document.getElementById('fullscreenChartStats');
+    const fullscreenChartControlsEl = document.getElementById('fullscreenChartControls');
+    const fsLiveToggleBtn = document.getElementById('fsLiveToggleBtn');
+    const fsLiveToggleIconEl = document.getElementById('fsLiveToggleIcon');
+    const fsClearGraphsBtn = document.getElementById('fsClearGraphsBtn');
+    const fsResetPeaksBtn = document.getElementById('fsResetPeaksBtn');
+    const fsZoomInBtn = document.getElementById('fsZoomInBtn');
+    const fsZoomOutBtn = document.getElementById('fsZoomOutBtn');
+    const fsExitBtn = document.getElementById('fsExitBtn');
 
     let livePaused = false;
     let splZoomFactor = 1;
@@ -753,16 +881,61 @@ void handleDashboardRoot()
     const zoomOutStep = 1.25;
     const minZoomFactor = 0.25;
     const maxZoomFactor = 4;
+    const lastMetrics = { spl: 0, peakSpl: 0, freq: 0, peakFreq: 0 };
+    let fullscreenChartKey = null;
+    let splHoverIndex = -1;
+    let freqHoverIndex = -1;
+    let hoverClientX = null;
+    let hoverClientY = null;
+    let lastResetCounter = null;
+    let deviceEpochOffsetMs = null;
+    let lastDeviceUptimeMs = null;
+
+    function getAnyFullscreenElement() {
+      return document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement || null;
+    }
+
+    async function requestAppFullscreen() {
+      const root = document.documentElement;
+      if (root.requestFullscreen) {
+        await root.requestFullscreen();
+        return;
+      }
+      if (root.webkitRequestFullscreen) {
+        root.webkitRequestFullscreen();
+        return;
+      }
+      if (root.msRequestFullscreen) {
+        root.msRequestFullscreen();
+        return;
+      }
+      throw new Error('Fullscreen API unavailable');
+    }
+
+    async function exitAppFullscreen() {
+      if (document.exitFullscreen) {
+        await document.exitFullscreen();
+        return;
+      }
+      if (document.webkitExitFullscreen) {
+        document.webkitExitFullscreen();
+        return;
+      }
+      if (document.msExitFullscreen) {
+        document.msExitFullscreen();
+      }
+    }
 
     function clamp(value, min, max) {
       return Math.max(min, Math.min(max, Number(value) || 0));
     }
 
     function getAutoRange(values, absoluteMin, absoluteMax, minSpan, padding, emptyMin, emptyMax, zoomFactor) {
+      const clampedZoom = Math.max(minZoomFactor, Math.min(maxZoomFactor, zoomFactor || 1));
+
       if (values.length === 0) {
         let min = emptyMin;
         let max = emptyMax;
-        const clampedZoom = Math.max(minZoomFactor, Math.min(maxZoomFactor, zoomFactor || 1));
         const mid = (min + max) / 2;
         let span = Math.max(1, (max - min) * clampedZoom);
         span = Math.min(span, absoluteMax - absoluteMin);
@@ -805,12 +978,21 @@ void handleDashboardRoot()
         max = Math.min(absoluteMax, min + 1);
       }
 
-      const clampedZoom = Math.max(minZoomFactor, Math.min(maxZoomFactor, zoomFactor || 1));
       const mid = (max + min) / 2;
       let zoomedSpan = Math.max(1, (max - min) * clampedZoom);
       zoomedSpan = Math.min(zoomedSpan, absoluteMax - absoluteMin);
-      min = mid - (zoomedSpan / 2);
-      max = mid + (zoomedSpan / 2);
+
+      // Near the floor, zoom-in should anchor to 0 instead of drifting around center.
+      const nearBottomThreshold = absoluteMin + Math.max(1, minSpan);
+      const anchorBottom = clampedZoom < 1 && mid <= nearBottomThreshold;
+      if (anchorBottom) {
+        min = absoluteMin;
+        max = min + zoomedSpan;
+      }
+      else {
+        min = mid - (zoomedSpan / 2);
+        max = mid + (zoomedSpan / 2);
+      }
 
       if (min < absoluteMin) {
         max += absoluteMin - min;
@@ -852,6 +1034,37 @@ void handleDashboardRoot()
       const w = size.width;
       const h = size.height;
       ctx.clearRect(0, 0, w, h);
+
+      const resetFlags = Array.isArray(rangeOptions.resetFlags) ? rangeOptions.resetFlags : [];
+      if (values.length > 0 && resetFlags.length > 0) {
+        const xDiv = Math.max(1, values.length - 1);
+        const step = values.length >= 2 ? (w / xDiv) : w;
+        const bandWidth = Math.max(5, step * 0.85);
+        const maxIndex = Math.min(values.length, resetFlags.length);
+
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.48)';
+        ctx.lineWidth = 1;
+
+        for (let i = 0; i < maxIndex; i++) {
+          if (!resetFlags[i]) {
+            continue;
+          }
+
+          const x = values.length >= 2 ? (i / xDiv) * w : (w / 2);
+          const left = Math.max(0, x - (bandWidth / 2));
+          const width = Math.min(w - left, bandWidth);
+          if (width <= 0) {
+            continue;
+          }
+
+          ctx.fillRect(left, 0, width, h);
+          ctx.beginPath();
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, h);
+          ctx.stroke();
+        }
+      }
 
       const range = getAutoRange(
         values,
@@ -899,6 +1112,23 @@ void handleDashboardRoot()
         ctx.stroke();
       }
 
+      // Draw a marker on the hovered sample so tooltip data maps to a visible point.
+      const hoverIndex = Number(rangeOptions.hoverIndex);
+      if (!Number.isNaN(hoverIndex) && hoverIndex >= 0 && hoverIndex < values.length) {
+        const xDiv = Math.max(1, values.length - 1);
+        const clamped = clamp(values[hoverIndex], rangeOptions.absoluteMin, rangeOptions.absoluteMax);
+        const markerX = (hoverIndex / xDiv) * w;
+        const markerY = h - ((clamped - range.min) / span) * h;
+
+        ctx.beginPath();
+        ctx.arc(markerX, markerY, 4.2, 0, Math.PI * 2);
+        ctx.fillStyle = rangeOptions.markerFillColor || '#2f3a4c';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = rangeOptions.markerStrokeColor || color;
+        ctx.stroke();
+      }
+
       rangeEl.textContent = rangeName + ': ' + range.min.toFixed(0) + ' - ' + range.max.toFixed(0) + ' ' + unit;
     }
 
@@ -910,7 +1140,11 @@ void handleDashboardRoot()
         padding: 3,
         emptyMin: 40,
         emptyMax: 100,
-        zoomFactor: splZoomFactor
+        zoomFactor: splZoomFactor,
+        resetFlags: resetEventPoints,
+        hoverIndex: splHoverIndex,
+        markerFillColor: '#2f3a4c',
+        markerStrokeColor: '#22c55e'
       });
 
       drawTrend(freqCtx, freqChart, freqPoints, '#60a5fa', 'Hz', freqRangeEl, 'Freq Range', {
@@ -920,46 +1154,123 @@ void handleDashboardRoot()
         padding: 2,
         emptyMin: 0,
         emptyMax: 40,
-        zoomFactor: freqZoomFactor
+        zoomFactor: freqZoomFactor,
+        resetFlags: resetEventPoints,
+        hoverIndex: freqHoverIndex,
+        markerFillColor: '#2f3a4c',
+        markerStrokeColor: '#60a5fa'
       });
     }
 
     function setLivePaused(paused) {
       livePaused = paused;
-      liveToggleIconEl.textContent = livePaused ? 'play_arrow' : 'pause';
-      liveToggleBtn.setAttribute('aria-label', livePaused ? 'Continue live updates' : 'Pause live updates');
-      liveToggleBtn.title = livePaused ? 'Continue live updates' : 'Pause live updates';
+      const liveLabel = livePaused ? 'Continue live updates' : 'Pause live updates';
+      const liveIcon = livePaused ? 'play_arrow' : 'pause';
+      liveToggleIconEl.textContent = liveIcon;
+      fsLiveToggleIconEl.textContent = liveIcon;
+      liveToggleBtn.setAttribute('aria-label', liveLabel);
+      liveToggleBtn.title = liveLabel;
+      fsLiveToggleBtn.setAttribute('aria-label', liveLabel);
+      fsLiveToggleBtn.title = liveLabel;
       if (livePaused) {
         statusEl.textContent = 'Paused @ ' + new Date().toLocaleTimeString();
       }
       else {
         tick();
       }
+
+      updateFullscreenStats();
+    }
+
+    function updateFullscreenStats() {
+      const fullscreenTarget = getFullscreenChartTarget();
+      if (!fullscreenTarget) {
+        fullscreenChartStatsEl.classList.remove('active');
+        fullscreenChartStatsEl.setAttribute('aria-hidden', 'true');
+        return;
+      }
+
+      const showingSpl = fullscreenTarget === 'spl';
+      const currentValue = showingSpl
+        ? Number(lastMetrics.spl || 0).toFixed(1) + ' dB'
+        : Math.round(Number(lastMetrics.freq || 0)) + ' Hz';
+      const peakValue = showingSpl
+        ? Number(lastMetrics.peakSpl || 0).toFixed(1) + ' dB'
+        : Math.round(Number(lastMetrics.peakFreq || 0)) + ' Hz';
+      const metricName = showingSpl ? 'SPL' : 'Frequency';
+
+      fullscreenChartStatsEl.innerHTML =
+        '<div class="fs-stats-title">' + metricName + '</div>' +
+        '<div class="fs-stats-row">Current: ' + currentValue + '</div>' +
+        '<div class="fs-stats-row">Peak: ' + peakValue + '</div>';
+      fullscreenChartStatsEl.classList.add('active');
+      fullscreenChartStatsEl.setAttribute('aria-hidden', 'false');
+    }
+
+    function getFullscreenChartTarget() {
+      if (!getAnyFullscreenElement()) {
+        return null;
+      }
+      return fullscreenChartKey;
     }
 
     function updateFullscreenIcons() {
-      const fullscreenTarget = document.fullscreenElement;
-      splFullIconEl.textContent = fullscreenTarget === splChart ? 'fullscreen_exit' : 'fullscreen';
-      freqFullIconEl.textContent = fullscreenTarget === freqChart ? 'fullscreen_exit' : 'fullscreen';
+      const fullscreenTarget = getFullscreenChartTarget();
+      splFullIconEl.textContent = fullscreenTarget === 'spl' ? 'fullscreen_exit' : 'fullscreen';
+      freqFullIconEl.textContent = fullscreenTarget === 'freq' ? 'fullscreen_exit' : 'fullscreen';
+
+      const controlsActive = fullscreenTarget !== null;
+      fullscreenChartControlsEl.classList.toggle('active', controlsActive);
+      fullscreenChartControlsEl.setAttribute('aria-hidden', controlsActive ? 'false' : 'true');
+
+      if (controlsActive) {
+        const graphLabel = fullscreenTarget === 'spl' ? 'SPL' : 'frequency';
+        fsLiveToggleBtn.setAttribute('aria-label', livePaused ? 'Continue live updates' : 'Pause live updates');
+        fsLiveToggleBtn.title = livePaused ? 'Continue live updates' : 'Pause live updates';
+        fsClearGraphsBtn.setAttribute('aria-label', 'Clear graph history');
+        fsClearGraphsBtn.title = 'Clear graph history';
+        fsResetPeaksBtn.setAttribute('aria-label', 'Reset peaks');
+        fsResetPeaksBtn.title = 'Reset peaks';
+        fsZoomInBtn.setAttribute('aria-label', 'Zoom in ' + graphLabel + ' graph');
+        fsZoomInBtn.title = 'Zoom in ' + graphLabel + ' graph';
+        fsZoomOutBtn.setAttribute('aria-label', 'Zoom out ' + graphLabel + ' graph');
+        fsZoomOutBtn.title = 'Zoom out ' + graphLabel + ' graph';
+      }
+
+      updateFullscreenStats();
     }
 
     function adjustZoom(currentZoom, factor) {
       return Math.max(minZoomFactor, Math.min(maxZoomFactor, currentZoom * factor));
     }
 
-    async function toggleFullscreen(canvas, label) {
+    function applyFullscreenGraphClass(graphKey) {
+      document.body.classList.toggle('fs-mode', graphKey !== null);
+      document.body.classList.toggle('fs-spl', graphKey === 'spl');
+      document.body.classList.toggle('fs-freq', graphKey === 'freq');
+    }
+
+    async function toggleFullscreen(graphKey, label) {
       try {
-        if (document.fullscreenElement === canvas) {
-          await document.exitFullscreen();
+        if (getAnyFullscreenElement() && fullscreenChartKey === graphKey) {
+          fullscreenChartKey = null;
+          applyFullscreenGraphClass(null);
+          await exitAppFullscreen();
           return;
         }
 
-        if (document.fullscreenElement) {
-          await document.exitFullscreen();
+        fullscreenChartKey = graphKey;
+        applyFullscreenGraphClass(fullscreenChartKey);
+
+        if (!getAnyFullscreenElement()) {
+          await requestAppFullscreen();
         }
 
-        await canvas.requestFullscreen();
+        updateFullscreenIcons();
+        drawCharts();
       } catch (err) {
+        fullscreenChartKey = null;
+        applyFullscreenGraphClass(null);
         statusEl.textContent = label + ' fullscreen unavailable';
       }
     }
@@ -975,7 +1286,7 @@ void handleDashboardRoot()
     }
 
     function showTooltip(clientX, clientY, index) {
-      if (index < 0 || index >= splPoints.length) {
+      if (index < 0 || index >= splPoints.length || index >= freqPoints.length || index >= timePoints.length) {
         hideTooltip();
         return;
       }
@@ -983,9 +1294,13 @@ void handleDashboardRoot()
       const timeLabel = formatTime(timePoints[index]);
       const splValue = clamp(splPoints[index], 0, 180).toFixed(1);
       const freqValue = Math.round(clamp(freqPoints[index], 0, 240));
+      const resetLabel = resetEventPoints[index]
+        ? '<div class="tooltip-reset">Peak Reset</div>'
+        : '';
 
       tooltipEl.innerHTML =
         '<div class="tooltip-time">' + timeLabel + '</div>' +
+        resetLabel +
         '<div>SPL: ' + splValue + ' dB</div>' +
         '<div>Freq: ' + freqValue + ' Hz</div>';
       tooltipEl.style.display = 'block';
@@ -998,40 +1313,107 @@ void handleDashboardRoot()
       left = Math.max(8, Math.min(left, maxLeft));
       top = Math.max(8, Math.min(top, maxTop));
 
+      hoverClientX = clientX;
+      hoverClientY = clientY;
       tooltipEl.style.left = left + 'px';
       tooltipEl.style.top = top + 'px';
     }
 
+    function setLinkedHoverIndices(index) {
+      if (!Number.isFinite(index)) {
+        splHoverIndex = -1;
+        freqHoverIndex = -1;
+        return;
+      }
+
+      splHoverIndex = splPoints.length > 0 ? Math.max(0, Math.min(splPoints.length - 1, index)) : -1;
+      freqHoverIndex = freqPoints.length > 0 ? Math.max(0, Math.min(freqPoints.length - 1, index)) : -1;
+    }
+
+    function clearHoverIndices() {
+      splHoverIndex = -1;
+      freqHoverIndex = -1;
+      hoverClientX = null;
+      hoverClientY = null;
+    }
+
+    function shiftHoverIndicesAfterTrim() {
+      if (splHoverIndex < 0 && freqHoverIndex < 0) {
+        return;
+      }
+
+      if (splHoverIndex >= 0) {
+        splHoverIndex -= 1;
+      }
+      if (freqHoverIndex >= 0) {
+        freqHoverIndex -= 1;
+      }
+
+      const sampleCount = Math.min(splPoints.length, freqPoints.length, timePoints.length);
+      const linkedIndex = splHoverIndex >= 0 ? splHoverIndex : freqHoverIndex;
+      if (sampleCount === 0 || linkedIndex < 0 || linkedIndex >= sampleCount) {
+        clearHoverIndices();
+        hideTooltip();
+        return;
+      }
+
+      if (hoverClientX !== null && hoverClientY !== null) {
+        showTooltip(hoverClientX, hoverClientY, linkedIndex);
+      }
+    }
+
     function bindHover(canvas) {
       canvas.addEventListener('mousemove', function (evt) {
-        if (splPoints.length === 0) {
+        const sampleCount = Math.min(splPoints.length, freqPoints.length, timePoints.length);
+        if (sampleCount === 0) {
           return;
         }
         const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0) {
+          return;
+        }
         const x = evt.clientX - rect.left;
         const ratio = Math.max(0, Math.min(1, x / rect.width));
-        const index = Math.round(ratio * (splPoints.length - 1));
+        const index = Math.round(ratio * (sampleCount - 1));
+        setLinkedHoverIndices(index);
         showTooltip(evt.clientX, evt.clientY, index);
+        drawCharts();
       });
 
       canvas.addEventListener('mouseleave', function () {
+        clearHoverIndices();
         hideTooltip();
+        drawCharts();
       });
 
       canvas.addEventListener('touchmove', function (evt) {
-        if (!evt.touches || evt.touches.length === 0 || splPoints.length === 0) {
+        const sampleCount = Math.min(splPoints.length, freqPoints.length, timePoints.length);
+        if (!evt.touches || evt.touches.length === 0 || sampleCount === 0) {
           return;
         }
         const touch = evt.touches[0];
         const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0) {
+          return;
+        }
         const x = touch.clientX - rect.left;
         const ratio = Math.max(0, Math.min(1, x / rect.width));
-        const index = Math.round(ratio * (splPoints.length - 1));
+        const index = Math.round(ratio * (sampleCount - 1));
+        setLinkedHoverIndices(index);
         showTooltip(touch.clientX, touch.clientY, index);
+        drawCharts();
       }, { passive: true });
 
-      canvas.addEventListener('touchend', hideTooltip, { passive: true });
-      canvas.addEventListener('touchcancel', hideTooltip, { passive: true });
+      canvas.addEventListener('touchend', function () {
+        clearHoverIndices();
+        hideTooltip();
+        drawCharts();
+      }, { passive: true });
+      canvas.addEventListener('touchcancel', function () {
+        clearHoverIndices();
+        hideTooltip();
+        drawCharts();
+      }, { passive: true });
     }
 
     bindHover(splChart);
@@ -1041,12 +1423,20 @@ void handleDashboardRoot()
       splPoints.length = 0;
       freqPoints.length = 0;
       timePoints.length = 0;
+      resetEventPoints.length = 0;
+      clearHoverIndices();
       drawCharts();
       hideTooltip();
     }
 
+    function clearGraphs() {
+      clearHistory();
+      statusEl.textContent = 'Graphs cleared @ ' + new Date().toLocaleTimeString();
+    }
+
     async function resetPeaks() {
       resetPeaksBtn.disabled = true;
+      fsResetPeaksBtn.disabled = true;
       try {
         const res = await fetch('/api/reset-peaks', {
           method: 'POST',
@@ -1057,7 +1447,10 @@ void handleDashboardRoot()
         const m = await res.json();
         peakEl.textContent = Number(m.peakSpl || 0).toFixed(1) + ' dB';
         pfreqEl.textContent = Math.round(Number(m.peakFreq || 0)) + ' Hz';
-        clearHistory();
+        lastMetrics.peakSpl = Number(m.peakSpl || 0);
+        lastMetrics.peakFreq = Number(m.peakFreq || 0);
+
+        updateFullscreenStats();
         statusEl.textContent = 'Peaks reset @ ' + new Date().toLocaleTimeString();
       } catch (err) {
         statusEl.textContent = 'Reset failed: ' + err.message;
@@ -1065,10 +1458,14 @@ void handleDashboardRoot()
 
       setTimeout(() => {
         resetPeaksBtn.disabled = false;
+        fsResetPeaksBtn.disabled = false;
       }, 250);
     }
 
     resetPeaksBtn.addEventListener('click', resetPeaks);
+    clearGraphsBtn.addEventListener('click', clearGraphs);
+    fsClearGraphsBtn.addEventListener('click', clearGraphs);
+    fsResetPeaksBtn.addEventListener('click', resetPeaks);
 
     liveToggleBtn.addEventListener('click', function () {
       setLivePaused(!livePaused);
@@ -1091,10 +1488,38 @@ void handleDashboardRoot()
       drawCharts();
     });
     splFullBtn.addEventListener('click', function () {
-      toggleFullscreen(splChart, 'SPL');
+      toggleFullscreen('spl', 'SPL');
     });
     freqFullBtn.addEventListener('click', function () {
-      toggleFullscreen(freqChart, 'Frequency');
+      toggleFullscreen('freq', 'Frequency');
+    });
+
+    fsZoomInBtn.addEventListener('click', function () {
+      const fullscreenTarget = getFullscreenChartTarget();
+      if (fullscreenTarget === 'spl') {
+        splZoomFactor = adjustZoom(splZoomFactor, zoomInStep);
+      }
+      else if (fullscreenTarget === 'freq') {
+        freqZoomFactor = adjustZoom(freqZoomFactor, zoomInStep);
+      }
+      drawCharts();
+    });
+
+    fsZoomOutBtn.addEventListener('click', function () {
+      const fullscreenTarget = getFullscreenChartTarget();
+      if (fullscreenTarget === 'spl') {
+        splZoomFactor = adjustZoom(splZoomFactor, zoomOutStep);
+      }
+      else if (fullscreenTarget === 'freq') {
+        freqZoomFactor = adjustZoom(freqZoomFactor, zoomOutStep);
+      }
+      drawCharts();
+    });
+
+    fsExitBtn.addEventListener('click', async function () {
+      if (getAnyFullscreenElement()) {
+        await exitAppFullscreen();
+      }
     });
 
     async function tick() {
@@ -1108,24 +1533,59 @@ void handleDashboardRoot()
         const m = await res.json();
 
         const spl = Number(m.spl || 0);
+        const peakSpl = Number(m.peakSpl || 0);
+        const freq = Number(m.freq || 0);
+        const peakFreq = Number(m.peakFreq || 0);
+        const resetCounter = Number(m.resetCounter);
+        const uptimeMs = Number(m.uptimeMs);
+
+        let resetDetected = false;
+        if (Number.isFinite(resetCounter)) {
+          if (lastResetCounter === null) {
+            lastResetCounter = resetCounter;
+          }
+          else if (resetCounter !== lastResetCounter) {
+            resetDetected = true;
+            lastResetCounter = resetCounter;
+          }
+        }
+
+        let sampleTime = Date.now();
+        if (Number.isFinite(uptimeMs)) {
+          if (deviceEpochOffsetMs === null || (lastDeviceUptimeMs !== null && uptimeMs < lastDeviceUptimeMs)) {
+            deviceEpochOffsetMs = Date.now() - uptimeMs;
+          }
+          lastDeviceUptimeMs = uptimeMs;
+          sampleTime = deviceEpochOffsetMs + uptimeMs;
+        }
+
+        lastMetrics.spl = spl;
+        lastMetrics.peakSpl = peakSpl;
+        lastMetrics.freq = freq;
+        lastMetrics.peakFreq = peakFreq;
+
         splEl.textContent = spl.toFixed(1) + ' dB';
-        peakEl.textContent = Number(m.peakSpl || 0).toFixed(1) + ' dB';
-        freqEl.textContent = Math.round(Number(m.freq || 0)) + ' Hz';
-        pfreqEl.textContent = Math.round(Number(m.peakFreq || 0)) + ' Hz';
+        peakEl.textContent = peakSpl.toFixed(1) + ' dB';
+        freqEl.textContent = Math.round(freq) + ' Hz';
+        pfreqEl.textContent = Math.round(peakFreq) + ' Hz';
 
         const pct = Math.max(0, Math.min(100, (spl / 180) * 100));
         barEl.style.width = pct + '%';
 
         splPoints.push(spl);
         freqPoints.push(Number(m.freq || 0));
-        timePoints.push(Date.now());
+        timePoints.push(sampleTime);
+        resetEventPoints.push(resetDetected ? 1 : 0);
         if (splPoints.length > maxPoints)
         {
           splPoints.shift();
           freqPoints.shift();
           timePoints.shift();
+          resetEventPoints.shift();
+          shiftHoverIndicesAfterTrim();
         }
         drawCharts();
+        updateFullscreenStats();
 
         statusEl.textContent = 'Live @ ' + new Date().toLocaleTimeString();
       } catch (err) {
@@ -1133,14 +1593,27 @@ void handleDashboardRoot()
       }
     }
 
+    fsLiveToggleBtn.addEventListener('click', function () {
+      setLivePaused(!livePaused);
+    });
+
     drawCharts();
     tick();
     setInterval(tick, 500);
     window.addEventListener('resize', drawCharts);
-    document.addEventListener('fullscreenchange', function () {
+    function handleFullscreenStateChange() {
+      if (!getAnyFullscreenElement()) {
+        fullscreenChartKey = null;
+        applyFullscreenGraphClass(null);
+        hideTooltip();
+      }
       updateFullscreenIcons();
       drawCharts();
-    });
+    }
+
+    document.addEventListener('fullscreenchange', handleFullscreenStateChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenStateChange);
+    document.addEventListener('MSFullscreenChange', handleFullscreenStateChange);
     updateFullscreenIcons();
   </script>
 </body>
@@ -1154,11 +1627,12 @@ void handleDashboardRoot()
 void handleDashboardMetrics()
 {
 #if DASHBOARD_SERVER_AVAILABLE
-  StaticJsonDocument<192> json;
+  StaticJsonDocument<224> json;
   json["spl"] = currentSPL;
   json["peakSpl"] = peakSPL;
   json["freq"] = currentFrequency;
   json["peakFreq"] = peakFrequency;
+  json["resetCounter"] = peakResetCounter;
   json["poweredOn"] = devicePoweredOn;
   json["uptimeMs"] = millis();
 
@@ -1173,11 +1647,13 @@ void handleDashboardResetPeaks()
 #if DASHBOARD_SERVER_AVAILABLE
   peakSPL = currentSPL;
   peakFrequency = currentFrequency;
+  recordPeakResetEvent();
 
-  StaticJsonDocument<96> json;
+  StaticJsonDocument<128> json;
   json["ok"] = true;
   json["peakSpl"] = peakSPL;
   json["peakFreq"] = peakFrequency;
+  json["resetCounter"] = peakResetCounter;
 
   String payload;
   serializeJson(json, payload);
@@ -1374,8 +1850,8 @@ void drawLoudnessBar(float spl)
 {
   int clampedSPL = constrain((int)round(spl), 30, 180);
   int barWidth = map(clampedSPL, 30, 180, 0, SCREEN_WIDTH - 2);
-  u8g2.drawFrame(0, 40, SCREEN_WIDTH, 10);
-  u8g2.drawBox(1, 41, barWidth, 8);
+  u8g2.drawFrame(0, 43, SCREEN_WIDTH, 10);
+  u8g2.drawBox(1, 44, barWidth, 8);
 }
 
 void page_measure()
@@ -1397,6 +1873,7 @@ void page_measure()
     noise = 0;
     memset(splReadings, 0, sizeof(splReadings));
     splIndex = 0;
+    recordPeakResetEvent();
     Serial.println("Meter reset");
   }
 
@@ -1457,6 +1934,7 @@ void setDevicePowerState(bool powerOn)
     u8g2.setPowerSave(0);
     peakSPL = 0;
     peakFrequency = 0;
+    recordPeakResetEvent();
     memset(splReadings, 0, sizeof(splReadings));
     splIndex = 0;
     startBackgroundAutoConnect();
